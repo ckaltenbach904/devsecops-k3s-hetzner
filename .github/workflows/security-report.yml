@@ -1,0 +1,45 @@
+name: Daily security report (continuous monitoring)
+
+on:
+  schedule:
+    - cron: '17 6 * * *'        # every day at 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  report:
+    name: Re-scan running image and manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/shoppro-app:latest" >> "$GITHUB_ENV"
+      - name: Trivy - new vulnerabilities in the deployed image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          format: table
+          output: trivy-image.txt
+          exit-code: '0'
+      - name: Trivy - Kubernetes misconfigurations (compliance)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: config
+          scan-ref: k8s
+          format: table
+          output: trivy-config.txt
+          exit-code: '0'
+      - name: Create the report issue (GitHub e-mails it to you)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "## Daily security report - $(date -u +%Y-%m-%d)"
+            echo "### Image vulnerabilities"; echo '```'; tail -c 25000 trivy-image.txt; echo '```'
+            echo "### Kubernetes configuration checks"; echo '```'; tail -c 25000 trivy-config.txt; echo '```'
+          } > report.md
+          gh label create security --color B60205 --description "Security scan results" --force || true
+          gh issue create --title "Daily security report - $(date -u +%Y-%m-%d)" --body-file report.md --label security

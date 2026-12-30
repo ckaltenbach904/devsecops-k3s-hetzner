@@ -1,0 +1,179 @@
+name: DevSecOps pipeline - ShopPro on k3s (Hetzner)
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:            # "Run workflow" button in the Actions tab
+# no pull_request trigger on purpose: code from forks never reaches the self-hosted runner
+
+permissions:
+  contents: read
+  issues: write                 # Snyk and ZAP reports are created as GitHub issues
+
+env:
+  IMAGE_NAME: shoppro-app
+  K8S_NAMESPACE: shoppro
+
+jobs:
+  # ---------------------------------------------------------------- Task 5
+  test:
+    name: 1 - Functional and security tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+      - run: npm test
+
+  # ---------------------------------------------------------------- Task 4
+  snyk:
+    name: 2 - Snyk SAST, SCA and IaC scans
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Install dependencies
+        working-directory: app
+        run: npm install --no-audit --no-fund
+      - uses: snyk/actions/setup@master
+      - name: Run Snyk scans
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          set +e
+          (cd app && snyk test) > snyk-sca.txt 2>&1;  echo "SCA exit code: $?"  >> snyk-sca.txt
+          snyk code test app    > snyk-sast.txt 2>&1; echo "SAST exit code: $?" >> snyk-sast.txt
+          snyk iac test k8s     > snyk-iac.txt 2>&1;  echo "IaC exit code: $?"  >> snyk-iac.txt
+          tail -n 25 snyk-sca.txt snyk-sast.txt snyk-iac.txt
+          exit 0
+      - name: Create GitHub issue with the Snyk report
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "## Snyk security report - pipeline run #${{ github.run_number }}"
+            echo "Commit: \`${{ github.sha }}\`"
+            echo
+            for part in "sca:SCA - open-source dependencies" "sast:SAST - source code (Snyk Code)" "iac:IaC - Kubernetes manifests"; do
+              echo "### ${part#*:}"
+              echo '```'
+              tail -c 15000 "snyk-${part%%:*}.txt"
+              echo '```'
+            done
+          } > snyk-report.md
+          gh label create security --color B60205 --description "Security scan results" --force || true
+          gh issue create --title "Snyk security report - run #${{ github.run_number }}" \
+            --body-file snyk-report.md --label security
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snyk-reports
+          path: snyk-*.*
+
+  # ---------------------------------------------------------------- Task 3
+  build-scan-push:
+    name: 3 - Docker build, Trivy scan, push to GHCR
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write           # push to GitHub Container Registry with the built-in token
+    steps:
+      - uses: actions/checkout@v5
+      - name: Log in to GitHub Container Registry
+        run: echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build the image
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${IMAGE_NAME}"
+          echo "IMAGE=$IMAGE:${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          echo "IMAGE_LATEST=$IMAGE:latest" >> "$GITHUB_ENV"
+          docker build --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            -t "$IMAGE:${GITHUB_SHA::7}" -t "$IMAGE:latest" app
+      - name: Trivy scan - full report
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          format: table
+          output: trivy-report.txt
+          exit-code: '0'
+      - name: Trivy gate - stop on CRITICAL vulnerabilities that have a fix
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          format: table
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+      - name: Push the image to GHCR (only if Trivy passed)
+        run: |
+          docker push "$IMAGE"
+          docker push "$IMAGE_LATEST"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trivy-report
+          path: trivy-report.txt
+
+  # ---------------------------------------------------------------- Tasks 2 and 5
+  deploy:
+    name: 4 - Deploy to k3s and smoke test
+    needs: build-scan-push
+    if: vars.DEPLOY_ENABLED == 'true'          # skipped until the server is ready
+    runs-on: [self-hosted, hetzner]            # runner on the server: no Kubernetes port open to the internet
+    env:
+      KUBECONFIG: /home/runner/.kube/deployer.yaml   # least-privilege "deployer" account
+    steps:
+      - uses: actions/checkout@v5
+      - name: Deploy the manifests
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${IMAGE_NAME}:${GITHUB_SHA::7}"
+          sed "s|IMAGE_PLACEHOLDER|$IMAGE|" k8s/deployment.yaml | kubectl apply -f -
+          kubectl apply -f k8s/service.yaml
+          kubectl rollout status deployment/shoppro -n "$K8S_NAMESPACE" --timeout=300s
+          kubectl get pods -n "$K8S_NAMESPACE"
+      - name: Smoke tests on the live application
+        run: |
+          CIP=$(kubectl get svc shoppro -n "$K8S_NAMESPACE" -o jsonpath='{.spec.clusterIP}')
+          curl -sf "http://$CIP/health" | grep -q '"ok"'
+          curl -sf "http://$CIP/api/products" | grep -q 'Smart Watch'
+          curl -sI "http://$CIP/" | grep -qi 'x-content-type-options: nosniff'
+          echo "Smoke tests passed"
+
+  # ---------------------------------------------------------------- Task 4
+  zap:
+    name: 5 - OWASP ZAP penetration scan
+    needs: deploy
+    runs-on: ubuntu-latest
+    env:
+      APP_URL: ${{ secrets.APP_URL }}           # secret, so the server IP is hidden in the public logs
+    steps:
+      - name: ZAP baseline scan
+        run: |
+          mkdir -p zap && chmod 777 zap
+          docker run --rm -v "$PWD/zap:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py -t "$APP_URL" -a -I -r zap-report.html -w zap-report.md \
+            || echo "ZAP finished with findings"
+      - name: Remove the server address from the reports
+        run: |
+          HOST=$(echo "$APP_URL" | sed -E 's#^https?://##; s#[:/].*$##')
+          HOST_RE=$(printf '%s' "$HOST" | sed 's/\./\\./g')
+          for f in zap/zap-report.*; do sed -i "s#${HOST_RE}#SERVER-IP#g" "$f"; done
+      - name: Create GitHub issue with the ZAP report
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          { echo "## OWASP ZAP penetration scan - pipeline run #${{ github.run_number }}"; echo; \
+            head -c 60000 zap/zap-report.md; } > zap-issue.md
+          gh label create security --color B60205 --description "Security scan results" --force -R "${{ github.repository }}" || true
+          gh issue create -R "${{ github.repository }}" --title "OWASP ZAP penetration scan - run #${{ github.run_number }}" \
+            --body-file zap-issue.md --label security
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zap-report
+          path: zap/zap-report.*

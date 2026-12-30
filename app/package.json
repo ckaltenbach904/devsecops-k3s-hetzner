@@ -1,0 +1,17 @@
+{
+  "name": "shoppro-online",
+  "version": "1.0.0",
+  "description": "ShopPro Online demo microservice for the DevSecOps Kubernetes pipeline",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "express": "^5.1.0"
+  },
+  "license": "MIT"
+}

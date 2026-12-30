@@ -1,0 +1,12 @@
+# k3s ServiceLB: public port 80 on the server -> pods (port 3000)
+apiVersion: v1
+kind: Service
+metadata:
+  name: shoppro
+  namespace: shoppro
+spec:
+  type: LoadBalancer
+  selector: {app: shoppro}
+  ports:
+    - port: 80
+      targetPort: 3000
